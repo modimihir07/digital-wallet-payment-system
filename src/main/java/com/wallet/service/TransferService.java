@@ -5,6 +5,8 @@ import com.wallet.dao.TransactionDAO;
 import com.wallet.dao.WalletDAO;
 import com.wallet.dto.TransferRequest;
 import com.wallet.dto.TransferResponse;
+import com.wallet.exception.DuplicateTransactionException;
+import com.wallet.exception.ForbiddenException;
 import com.wallet.exception.InsufficientBalanceException;
 import com.wallet.exception.ResourceNotFoundException;
 import com.wallet.exception.WalletFrozenException;
@@ -61,12 +63,27 @@ public class TransferService {
     }
 
     /**
-     * Executes an atomic P2P transfer.
+     * Executes an atomic P2P transfer (internal/test entry point without caller ownership check).
      *
      * @param req transfer payload
      * @return response with txn id and replay flag
      */
     public TransferResponse transfer(TransferRequest req) {
+        return transferInternal(null, req);
+    }
+
+    /**
+     * Executes an atomic P2P transfer after verifying the authenticated caller owns the source wallet.
+     *
+     * @param callerUserId authenticated user id
+     * @param req          transfer payload
+     * @return response with txn id and replay flag
+     */
+    public TransferResponse transfer(long callerUserId, TransferRequest req) {
+        return transferInternal(callerUserId, req);
+    }
+
+    private TransferResponse transferInternal(Long callerUserId, TransferRequest req) {
         if (req.getAmount() == null || req.getAmount().compareTo(BigDecimal.ZERO) <= 0) {
             throw new IllegalArgumentException("Amount must be > 0");
         }
@@ -80,27 +97,43 @@ public class TransferService {
 
         return txManager.execute(conn -> {
             try {
+                // 0. Ownership check (prevents IDOR before idempotency replay or locking).
+                if (callerUserId != null) {
+                    Wallet ownerCheck = walletDAO.findById(conn, req.getFromWalletId())
+                            .orElseThrow(() -> new ResourceNotFoundException("Source wallet not found"));
+                    if (ownerCheck.getUserId() != callerUserId) {
+                        throw new ForbiddenException("Access denied: you do not own the source wallet");
+                    }
+                }
+
                 // 1. Idempotency: a SUCCESS txn with the same key is replayed, never duplicated.
                 Optional<Transaction> existing = transactionDAO.findByIdempotencyKey(conn, key);
-                if (existing.isPresent() && "SUCCESS".equals(existing.get().getStatus())) {
+                if (existing.isPresent()) {
                     Transaction t = existing.get();
-                    log.info("Idempotent replay key={} txn={}", key, t.getTxnId());
-                    return new TransferResponse(t.getTxnId(), t.getStatus(), t.getAmount(), true);
+                    if ("SUCCESS".equals(t.getStatus())) {
+                        log.info("Idempotent replay key={} txn={}", key, t.getTxnId());
+                        return new TransferResponse(t.getTxnId(), t.getStatus(), t.getAmount(), true);
+                    }
+                    throw new DuplicateTransactionException(
+                            "Idempotency key already used with status: " + t.getStatus());
                 }
 
                 // 2. BEGIN (handled by TxManager) + row-level locks.
                 //    Lock ordering by wallet id avoids deadlocks when A->B and B->A race.
                 long first = Math.min(req.getFromWalletId(), req.getToWalletId());
                 long second = Math.max(req.getFromWalletId(), req.getToWalletId());
-                walletDAO.findByIdForUpdate(conn, first);
-                walletDAO.findByIdForUpdate(conn, second);
+                Optional<Wallet> firstWallet = walletDAO.findByIdForUpdate(conn, first);
+                Optional<Wallet> secondWallet = walletDAO.findByIdForUpdate(conn, second);
 
-                Wallet from = walletDAO.findByIdForUpdate(conn, req.getFromWalletId())
+                Wallet from = (first == req.getFromWalletId() ? firstWallet : secondWallet)
                         .orElseThrow(() -> new ResourceNotFoundException("Source wallet not found"));
-                Wallet to = walletDAO.findByIdForUpdate(conn, req.getToWalletId())
+                Wallet to = (first == req.getToWalletId() ? firstWallet : secondWallet)
                         .orElseThrow(() -> new ResourceNotFoundException("Destination wallet not found"));
 
-                // 3. Validate AFTER locking (balances cannot change under us now).
+                // 3. Validate AFTER locking (balances/ownership/status cannot change under us now).
+                if (callerUserId != null && from.getUserId() != callerUserId) {
+                    throw new ForbiddenException("Access denied: you do not own the source wallet");
+                }
                 if (!"ACTIVE".equals(from.getStatus())) {
                     throw new WalletFrozenException("Source wallet is " + from.getStatus());
                 }
@@ -112,11 +145,8 @@ public class TransferService {
                             "Insufficient balance: have " + from.getBalance() + ", need " + req.getAmount());
                 }
 
-                // 4. Move money.
-                walletDAO.adjustBalance(conn, from.getWalletId(), req.getAmount().negate());
-                walletDAO.adjustBalance(conn, to.getWalletId(), req.getAmount());
-
-                // 5. Record the transaction (UNIQUE key is the race backstop).
+                // 4. Record the transaction BEFORE mutating balances so concurrent duplicate-key
+                //    requests cannot adjust balances and then commit on constraint conflict.
                 Transaction tx = new Transaction();
                 tx.setFromWallet(from.getWalletId());
                 tx.setToWallet(to.getWalletId());
@@ -129,11 +159,21 @@ public class TransferService {
                 try {
                     txnId = transactionDAO.insert(conn, tx);
                 } catch (SQLIntegrityConstraintViolationException dup) {
-                    // Another thread committed the same key first: replay it.
+                    conn.rollback();
                     Transaction winner = transactionDAO.findByIdempotencyKey(conn, key)
-                            .orElseThrow(() -> new RuntimeException("Idempotency conflict"));
+                            .orElseThrow(() -> new DuplicateTransactionException(
+                                    "Idempotency conflict for key: " + key));
+                    if (!"SUCCESS".equals(winner.getStatus())) {
+                        throw new DuplicateTransactionException(
+                                "Idempotency conflict with status: " + winner.getStatus());
+                    }
+                    log.info("Concurrent idempotent replay key={} txn={}", key, winner.getTxnId());
                     return new TransferResponse(winner.getTxnId(), winner.getStatus(), winner.getAmount(), true);
                 }
+
+                // 5. Move money (only reached by the single transaction that won the idempotency insert).
+                walletDAO.adjustBalance(conn, from.getWalletId(), req.getAmount().negate());
+                walletDAO.adjustBalance(conn, to.getWalletId(), req.getAmount());
 
                 // 6. Append the two ledger lines with post-tx balances.
                 Wallet fromAfter = walletDAO.findById(conn, from.getWalletId()).orElseThrow();
@@ -166,7 +206,7 @@ public class TransferService {
     }
 
     /**
-     * Fetches a transaction by id.
+     * Fetches a transaction by id (internal/unscoped).
      *
      * @param txnId id
      * @return transaction
@@ -175,6 +215,34 @@ public class TransferService {
         try (Connection conn = dataSource.getConnection()) {
             return transactionDAO.findById(conn, txnId)
                     .orElseThrow(() -> new ResourceNotFoundException("Transaction not found: " + txnId));
+        } catch (SQLException e) {
+            throw new RuntimeException(e);
+        }
+    }
+
+    /**
+     * Fetches a transaction by id after verifying caller is a party to it or an admin.
+     *
+     * @param callerUserId authenticated user id
+     * @param isAdmin      whether caller has ADMIN role
+     * @param txnId        transaction id
+     * @return transaction
+     */
+    public Transaction get(long callerUserId, boolean isAdmin, long txnId) {
+        try (Connection conn = dataSource.getConnection()) {
+            Transaction txn = transactionDAO.findById(conn, txnId)
+                    .orElseThrow(() -> new ResourceNotFoundException("Transaction not found: " + txnId));
+            if (isAdmin) {
+                return txn;
+            }
+            boolean ownsFrom = txn.getFromWallet() != null && walletDAO.findById(conn, txn.getFromWallet())
+                    .map(w -> w.getUserId() == callerUserId).orElse(false);
+            boolean ownsTo = txn.getToWallet() != null && walletDAO.findById(conn, txn.getToWallet())
+                    .map(w -> w.getUserId() == callerUserId).orElse(false);
+            if (!ownsFrom && !ownsTo) {
+                throw new ForbiddenException("Access denied to transaction " + txnId);
+            }
+            return txn;
         } catch (SQLException e) {
             throw new RuntimeException(e);
         }

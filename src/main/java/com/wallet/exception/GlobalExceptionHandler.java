@@ -46,6 +46,13 @@ public class GlobalExceptionHandler {
         return body(HttpStatus.FORBIDDEN, e.getMessage(), req.getRequestURI());
     }
 
+    /** Maps unauthorized ownership access to 403. */
+    @ExceptionHandler(ForbiddenException.class)
+    public ResponseEntity<Map<String, Object>> handleForbidden(
+            ForbiddenException e, HttpServletRequest req) {
+        return body(HttpStatus.FORBIDDEN, e.getMessage(), req.getRequestURI());
+    }
+
     /** Maps duplicate txn to 409. */
     @ExceptionHandler(DuplicateTransactionException.class)
     public ResponseEntity<Map<String, Object>> handleDuplicate(
